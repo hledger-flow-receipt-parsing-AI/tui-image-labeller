@@ -5,10 +5,11 @@ adding a new one would create.
 No urwid in here, so everything is testable without a terminal.
 """
 
+import copy
 import re
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 from typeguard import typechecked
 
@@ -22,6 +23,21 @@ WILDCARD = "*"
 # Two sibling names this alike are probably the same category misspelt.
 SIMILARITY_CUTOFF = 0.8
 _SEGMENT = re.compile(r"^[a-z0-9_]+$")
+T = TypeVar("T")
+# The part of a name that differs from another name: [start, end).
+Span = Tuple[int, int]
+# Ctrl+Delete in a category text: cut up to and including the next ':'.
+# A terminal may send it as Alt+d (VS Code's terminal does).
+CUT_PART_KEYS = ("ctrl delete", "meta d")
+
+
+@typechecked
+def cut_to_separator(*, text: str, position: int) -> str:
+    """*text* without what follows *position* up to and including the next
+    ``:`` (up to the end when there is none)."""
+    found = text.find(SEPARATOR, position)
+    stop = len(text) if found < 0 else found + 1
+    return text[:position] + text[stop:]
 
 
 @dataclass(frozen=True)
@@ -40,9 +56,79 @@ class AdditionPlan:
     same_name_elsewhere: Tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class Spellings:
+    """Sibling categories one letter apart (each from the next one along
+    a chain: ``abonement``, ``abonnement``, ``abbonnement``): probably one
+    category spelt several ways."""
+
+    parent: str
+    names: Tuple[str, ...]  # alphabetical
+
+    @property
+    def paths(self) -> Tuple[str, ...]:
+        return tuple(
+            _join(parent=self.parent, name=name) for name in self.names
+        )
+
+
 @typechecked
 def _join(*, parent: str, name: str) -> str:
     return f"{parent}{SEPARATOR}{name}" if parent else name
+
+
+@typechecked
+def letter_difference(*, a: str, b: str) -> Optional[Tuple[Span, Span]]:
+    """When *a* and *b* are one letter apart (one letter added, dropped or
+    changed), the part of each that differs; the one without the letter has an
+    empty span.  None otherwise.
+
+    A digit changed into another digit does not count (``2024`` and
+    ``2025`` differ on purpose), nor does a ``:`` (that changes the depth),
+    nor an empty part (``a:`` is still being typed).
+    """
+    if a == b or abs(len(a) - len(b)) > 1:
+        return None
+    if "" in a.split(SEPARATOR) or "" in b.split(SEPARATOR):
+        return None
+    start = 0
+    while start < min(len(a), len(b)) and a[start] == b[start]:
+        start += 1
+    after = start + 1
+    if len(a) == len(b):
+        if a[after:] != b[after:]:
+            return None
+        if a[start].isdigit() and b[start].isdigit():
+            return None
+        spans = ((start, start + 1), (start, start + 1))
+    elif len(a) > len(b):
+        if a[after:] != b[start:]:
+            return None
+        spans = ((start, start + 1), (start, start))
+    else:
+        if a[start:] != b[after:]:
+            return None
+        spans = ((start, start), (start, start + 1))
+    (a_start, a_end), (b_start, b_end) = spans
+    if SEPARATOR in a[a_start:a_end] + b[b_start:b_end]:
+        return None
+    return spans
+
+
+@typechecked
+def one_letter_apart(*, a: str, b: str) -> bool:
+    return letter_difference(a=a, b=b) is not None
+
+
+@typechecked
+def _merge_tree(*, into: Dict[Any, Any], other: Dict[Any, Any]) -> None:
+    """Everything in *other* also in *into* (what *into* has stays)."""
+    for key, value in other.items():
+        child = value if isinstance(value, dict) else {}
+        if not isinstance(into.get(key), dict):
+            into[key] = copy.deepcopy(child)
+        else:
+            _merge_tree(into=into[key], other=child)
 
 
 @typechecked
@@ -194,6 +280,63 @@ class CategoryStore:
         )
 
     @typechecked
+    def one_letter_off(self, *, path: str) -> List[str]:
+        """The categories one letter away from *path*, at the same depth (one
+        letter added, dropped or changed in one of its parts), in tree
+        order."""
+        wanted = path.strip().lower()
+        if not wanted:
+            return []
+        return [
+            other
+            for other in self.paths()
+            if letter_difference(a=wanted, b=other) is not None
+        ]
+
+    @typechecked
+    def spellings_along(self, *, path: str) -> List[Spellings]:
+        """For every part of *path* that exists, from the top: it and its
+        siblings one letter away from it (or from one another, along a chain),
+        when there are any."""
+        found: List[Spellings] = []
+        parent = ""
+        for segment in path.strip().lower().split(SEPARATOR):
+            child = _join(parent=parent, name=segment)
+            if not segment or not self.exists(path=child):
+                break
+            siblings = self.children(path=parent)
+            group = [segment]
+            todo = [segment]
+            while todo:
+                name = todo.pop()
+                for sibling in siblings:
+                    if sibling not in group and one_letter_apart(
+                        a=name, b=sibling
+                    ):
+                        group.append(sibling)
+                        todo.append(sibling)
+            if len(group) > 1:
+                found.append(
+                    Spellings(parent=parent, names=tuple(sorted(group)))
+                )
+            parent = child
+        return found
+
+    @typechecked
+    def with_path(self, *, path: str) -> "CategoryStore":
+        """A copy in memory with *path* and its missing parents added: the tree
+        as it would be (nothing is saved)."""
+        tree = copy.deepcopy(self._hierarchy)
+        segments = [
+            segment
+            for segment in path.strip().lower().split(SEPARATOR)
+            if segment
+        ]
+        if segments:
+            _insert(tree=tree, segments=segments)
+        return CategoryStore(hierarchy=tree)
+
+    @typechecked
     def plan_addition(self, *, parent: str, text: str) -> AdditionPlan:
         """Preview adding *text* (may contain ':') under *parent* ('' is the
         root).
@@ -277,3 +420,65 @@ class CategoryStore:
         self._hierarchy.clear()
         self._hierarchy.update(fresh)
         return created
+
+    @typechecked
+    def merge_into(self, *, source: str, target: str) -> List[str]:
+        """Every category under *source* also under *target* (merged with what
+        *target* has); return the paths created.
+
+        *source* stays: see
+        :meth:`remove`.
+        """
+        source = source.strip().lower()
+        target = target.strip().lower()
+        if source == target or target.startswith(f"{source}{SEPARATOR}"):
+            raise ValueError(f"Cannot merge {source!r} into {target!r}.")
+        for path in (source, target):
+            if not self.exists(path=path):
+                raise ValueError(f"'{path}' does not exist.")
+
+        def merge(tree: Dict[Any, Any]) -> List[str]:
+            view = CategoryStore(hierarchy=tree)
+            before = set(view.paths())
+            into = view._children_of(path=target)
+            other = view._children_of(path=source)
+            if into is None or other is None:
+                raise ValueError(f"Cannot merge {source!r} into {target!r}.")
+            _merge_tree(into=into, other=other)
+            return [path for path in view.paths() if path not in before]
+
+        return self._change(edit=merge)
+
+    @typechecked
+    def remove(self, *, path: str) -> None:
+        """*path* and every category under it go."""
+        path = path.strip().lower()
+        if not self.exists(path=path):
+            raise ValueError(f"'{path}' does not exist.")
+        segments = path.split(SEPARATOR)
+        parent = SEPARATOR.join(segments[:-1])
+
+        def drop(tree: Dict[Any, Any]) -> None:
+            node = CategoryStore(hierarchy=tree)._children_of(path=parent)
+            if node is None or segments[-1] not in node:
+                raise ValueError(f"'{path}' does not exist.")
+            del node[segments[-1]]
+
+        self._change(edit=drop)
+
+    @typechecked
+    def _change(self, *, edit: Callable[[Dict[Any, Any]], T]) -> T:
+        """Apply *edit* to the tree.
+
+        With a categories file: to the file as
+        it is now (an edit made in an editor meanwhile is kept), saved, and
+        only then to the shared tree; a failed save changes nothing.
+        """
+        if self._yaml_path is None:
+            return edit(self._hierarchy)
+        fresh = load_categories(yaml_path=self._yaml_path)
+        result = edit(fresh)
+        save_categories(yaml_path=self._yaml_path, hierarchy=fresh)
+        self._hierarchy.clear()
+        self._hierarchy.update(fresh)
+        return result

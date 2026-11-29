@@ -298,4 +298,129 @@ def test_failed_save_changes_neither_file_nor_tree(
 
     assert path.read_text(encoding="utf-8") == original
     assert tree == _tree()
+
+
+# ------------------------------------------------- one letter apart
+
+
+@pytest.mark.parametrize(
+    "a, b, spans",
+    [
+        ("kwarttgeld", "kwartgeld", ((5, 6), (5, 5))),  # a letter too many
+        ("kwartgeld", "kwarttgeld", ((5, 5), (5, 6))),  # a letter missing
+        ("kwartgeld", "kwartgelt", ((8, 9), (8, 9))),  # a letter changed
+        ("a:kwartgeld", "a:kwartgelt", ((10, 11), (10, 11))),
+    ],
+)
+def test_letter_difference_says_which_letter(
+    a: str, b: str, spans: object
+) -> None:
+    assert category_store.letter_difference(a=a, b=b) == spans
+
+
+@pytest.mark.parametrize(
+    "a, b",
+    [
+        ("kwartgeld", "kwartgeld"),  # the same
+        ("kwartgeld", "kwrtgelt"),  # two letters
+        ("periode:2024", "periode:2025"),  # a year: different on purpose
+        ("club1", "club2"),
+        ("a:bc", "abc"),  # a colon: another depth
+        ("a:b", "a:"),
+    ],
+)
+def test_not_one_letter_apart(a: str, b: str) -> None:
+    assert not category_store.one_letter_apart(a=a, b=b)
+
+
+def _spelt() -> Dict[str, Any]:
+    return {
+        "kwartgeld": {"periode": {"sportclub": {}, "tijdschrift": {}}},
+        "kwarttgeld": {"periode": {"vrijetijd": {}}},
+        "kwartgelt": {},
+        "ledenclub": {"periode": {}},
+    }
+
+
+def test_one_letter_off_finds_existing_paths_at_the_same_depth() -> None:
+    store = CategoryStore(hierarchy=_spelt())
+    assert store.one_letter_off(path="kwarttgeld:periode:sportclub") == [
+        "kwartgeld:periode:sportclub"
+    ]
+    assert store.one_letter_off(path="kwartgeld:periode:tijdschrif") == [
+        "kwartgeld:periode:tijdschrift"
+    ]
+    assert store.one_letter_off(path="ledenclub:periode:sportclub") == []
+    assert store.one_letter_off(path="") == []
+
+
+def test_spellings_along_a_path_follow_a_chain_of_siblings() -> None:
+    store = CategoryStore(hierarchy=_spelt())
+    found = store.spellings_along(path="kwarttgeld:periode:vrijetijd")
+    assert len(found) == 1
+    # kwarttgeld and kwartgelt are two letters apart, both one from
+    # kwartgeld.
+    assert found[0].parent == ""
+    assert found[0].paths == ("kwartgeld", "kwartgelt", "kwarttgeld")
+    assert store.spellings_along(path="ledenclub:periode") == []
+    # Only the parts that exist count.
+    assert store.spellings_along(path="kwartgeldd") == []
+
+
+def test_with_path_is_a_copy_with_the_path_added() -> None:
+    store = CategoryStore(hierarchy=_spelt())
+    view = store.with_path(path="ledenclub:periode:klok")
+    assert view.exists(path="ledenclub:periode:klok")
+    assert not store.exists(path="ledenclub:periode:klok")
+
+
+def test_merge_into_then_remove_collapses_two_spellings(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "categories.yaml"
+    path.write_text(yaml.safe_dump(_spelt()), encoding="utf-8")
+    tree = _spelt()
+    store = CategoryStore(hierarchy=tree, yaml_path=str(path))
+
+    created = store.merge_into(source="kwarttgeld", target="kwartgeld")
+    assert created == ["kwartgeld:periode:vrijetijd"]
+    store.remove(path="kwarttgeld")
+
+    on_disk = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert on_disk["kwartgeld"] == {
+        "periode": {"sportclub": {}, "tijdschrift": {}, "vrijetijd": {}}
+    }
+    assert "kwarttgeld" not in on_disk and "kwarttgeld" not in tree
+    assert store.exists(path="kwartgeld:periode:vrijetijd")
+
+
+def test_merge_refuses_a_path_into_itself_or_a_missing_one() -> None:
+    store = CategoryStore(hierarchy=_spelt())
+    for source, target in (
+        ("kwartgeld", "kwartgeld:periode"),
+        ("kwartgeld", "kwartgeld"),
+        ("nergens", "kwartgeld"),
+    ):
+        with pytest.raises(ValueError):
+            store.merge_into(source=source, target=target)
+    with pytest.raises(ValueError):
+        store.remove(path="nergens")
     assert not store.exists(path="repairs:boat")
+
+
+@pytest.mark.parametrize(
+    "position, expected",
+    [
+        (0, "periode:sportclub"),  # the whole first part and its ':'
+        (3, "kwaperiode:sportclub"),  # from the middle of a part
+        (9, "kwartgeldperiode:sportclub"),  # on the ':': only the ':'
+        (18, "kwartgeld:periode:"),  # the last part: up to the end
+        (27, "kwartgeld:periode:sportclub"),  # at the end: nothing
+    ],
+)
+def test_cut_to_separator(position: int, expected: str) -> None:
+    text = "kwartgeld:periode:sportclub"
+    assert (
+        category_store.cut_to_separator(text=text, position=position)
+        == expected
+    )

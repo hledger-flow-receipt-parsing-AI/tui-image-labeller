@@ -34,6 +34,9 @@ def setup_palette() -> List[tuple]:
         # Category dropdown and new-category screen.
         ("dropdown", "white", "dark blue"),
         ("dropdown_selected", "black", "light cyan"),
+        # New-category screen while adding: what Enter creates, the cursor.
+        ("new_category", "black", "light green"),
+        ("new_category_cursor", "white", "dark green"),
         # The loading bar while the AI suggestions are worked out.
         ("loading", "yellow", "black"),
     ]

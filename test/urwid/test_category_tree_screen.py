@@ -1,5 +1,6 @@
 """The new-category screen: browse the whole tree to see what exists, then
-add a category deliberately, with a warning when it looks like a duplicate."""
+add a category deliberately; while adding, the new category is in the tree
+itself, highlighted."""
 
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -48,6 +49,17 @@ def _press(screen: CategoryTreeScreen, *keys: str) -> None:
 def _text(screen: CategoryTreeScreen) -> str:
     canvas = screen.render(SIZE, focus=True)
     return "\n".join(row.decode("utf-8").rstrip() for row in canvas.text)
+
+
+def _styled(screen: CategoryTreeScreen) -> List[Tuple[str, str]]:
+    """Every (style, text) run the screen draws in a style of its own."""
+    canvas = screen.render(SIZE, focus=True)
+    return [
+        (attr, text.decode("utf-8"))
+        for row in canvas.content()
+        for attr, _charset, text in row
+        if attr
+    ]
 
 
 # ------------------------------------------------------------------- rows
@@ -230,28 +242,11 @@ def test_existing_name_is_used_without_adding() -> None:
     assert store.paths() == before
 
 
-def test_look_alike_needs_a_second_enter() -> None:
+def test_a_look_alike_is_created_with_one_enter() -> None:
     screen, store, used, _ = _screen()
     _press(screen, "n", *"grocries", "enter")
-    assert screen.confirm_pending
-    assert used == []
-    assert not store.exists(path="grocries")
-    assert "groceries" in _text(screen)
-
-    _press(screen, "enter")
     assert used == ["grocries"]
     assert store.exists(path="grocries")
-
-
-def test_editing_resets_the_look_alike_confirmation() -> None:
-    screen, store, used, _ = _screen()
-    _press(screen, "n", *"grocries", "enter")
-    assert screen.confirm_pending
-    _press(screen, "backspace")
-    assert not screen.confirm_pending
-    _press(screen, "s", "enter")
-    assert used == []  # asks again for the edited name
-    assert screen.confirm_pending
 
 
 def test_enter_does_nothing_while_the_name_is_invalid() -> None:
@@ -307,19 +302,59 @@ def test_browsing_screen_shows_tree_cursor_and_legend() -> None:
     assert "n new child" in text and "Esc back" in text
 
 
-def test_adding_screen_shows_the_preview() -> None:
+def test_adding_shows_the_new_categories_in_the_tree_highlighted() -> None:
     screen, _, _, _ = _screen(typed_text="repairs:house:kitchen")
-    text = _text(screen)
-    assert "Add under repairs: house:kitchen" in text
-    assert "creates" in text
-    assert "repairs:house" in text
-    assert "repairs:house:kitchen" in text
-    assert "Enter create" in text
+    lines = _text(screen).splitlines()
+    # In the tree where they will be: house between car and the end of
+    # repairs, kitchen under it.
+    tree = [line.strip() for line in lines[2:9]]
+    assert tree == [
+        "(top level)",
+        "+ groceries",
+        "- repairs",
+        "bike",
+        "car",
+        "- house",
+        "kitchen",
+    ]
+    # Only the new branch and leaf stand out (and the typing cursor after
+    # the leaf); not the node they are added under, nor the rest.
+    assert [run for run in _styled(screen) if run[0] != "navigation"] == [
+        ("new_category", "house"),
+        ("new_category", "kitchen"),
+        ("new_category_cursor", " "),
+    ]
+    assert "Enter create" in _text(screen)
 
 
-def test_same_name_elsewhere_is_mentioned() -> None:
+def test_adding_says_nothing_about_existing_categories() -> None:
     screen, _, _, _ = _screen(typed_text="restaurant:ah")
-    assert "groceries:ah" in _text(screen)
+    text = _text(screen)
+    assert "groceries:ah" not in text
+    assert "Add under" not in text and "creates" not in text
+    assert text.splitlines()[-1] == "Enter create   Esc stop adding"
+
+
+def test_an_existing_part_of_what_is_typed_is_not_highlighted() -> None:
+    screen, _, _, _ = _screen(typed_text="repairs")
+    _press(screen, "n", *"bike:bell")
+    styled = [run for run in _styled(screen) if run[0] != "navigation"]
+    assert styled == [
+        ("new_category", "bell"),
+        ("new_category_cursor", " "),
+    ]
+    assert "bell" in _text(screen)
+
+
+def test_the_typing_cursor_follows_left_and_a_colon_opens_a_new_row() -> None:
+    screen, _, _, _ = _screen()
+    _press(screen, "n", *"travel", "left", "left")
+    assert ("new_category_cursor", "e") in _styled(screen)
+    _press(screen, "end", ":")
+    lines = _text(screen).splitlines()
+    at = next(i for i, line in enumerate(lines) if line.strip() == "travel")
+    assert lines[at + 1].strip() == ""  # the part still to type
+    assert ("new_category_cursor", " ") in _styled(screen)
 
 
 def test_cursor_row_stays_visible_in_a_long_tree() -> None:
@@ -345,3 +380,11 @@ def test_screen_always_takes_keys() -> None:
     assert screen.selectable()
     _press(screen, "down", "right", "left", "enter")
     assert screen.cursor_path == ""
+
+
+def test_ctrl_delete_cuts_a_part_while_adding() -> None:
+    screen, _, _, _ = _screen()
+    _press(screen, "n", *"house:kitchen", "home", "ctrl delete")
+    assert screen.input.edit_text == "kitchen"
+    _press(screen, "meta d")
+    assert screen.input.edit_text == ""

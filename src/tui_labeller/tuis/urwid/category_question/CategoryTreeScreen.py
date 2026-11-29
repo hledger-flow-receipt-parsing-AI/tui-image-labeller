@@ -1,5 +1,9 @@
 """The new-category screen: the whole category tree, so the user sees what
-already exists, with a deliberate way to add a category under any node."""
+already exists, with a deliberate way to add a category under any node.
+
+While adding, the category typed is in the tree itself, where it will be:
+the branches and the leaf it creates are highlighted, nothing else is.
+"""
 
 from dataclasses import dataclass
 from typing import Any, Callable, List, Optional, Set, Tuple
@@ -8,9 +12,11 @@ import urwid
 from typeguard import typechecked
 
 from tui_labeller.categories.category_store import (
+    CUT_PART_KEYS,
     SEPARATOR,
     AdditionPlan,
     CategoryStore,
+    cut_to_separator,
 )
 from tui_labeller.categories.category_yaml import CategorySaveError
 
@@ -18,13 +24,15 @@ ROOT = ""
 ROOT_LABEL = "(top level)"
 PAGE_ROWS = 10
 ATTR_CURSOR = "dropdown_selected"
+# While adding: the categories that Enter creates, and the typing cursor.
+ATTR_NEW = "new_category"
+ATTR_TYPING = "new_category_cursor"
 BROWSING_LEGEND = (
     "Up/Down move   Right/Left open/close   n new child here\n"
     "Enter use this category   Esc back"
 )
 ADDING_LEGEND = "Enter create   Esc stop adding"
 _EDIT_KEYS = ("backspace", "delete", "left", "right", "home", "end")
-_SHOWN_ELSEWHERE = 3
 
 
 @dataclass(frozen=True)
@@ -71,15 +79,40 @@ def visible_tree_rows(
 
 
 @typechecked
-def _row_label(*, row: TreeRow, is_cursor: bool) -> str:
+def _row_lead(*, row: TreeRow, is_cursor: bool) -> str:
+    """What stands before the name: the cursor marker, the indentation and
+    the open / closed icon of a branch."""
     marker = "> " if is_cursor else "  "
     if row.path == ROOT:
-        return f"{marker}{ROOT_LABEL}"
+        return marker
     icon = "  "
     if row.has_children:
         icon = "- " if row.expanded else "+ "
-    name = row.path.split(SEPARATOR)[-1]
-    return f"{marker}{'    ' * (row.depth - 1)}{icon}{name}"
+    return f"{marker}{'    ' * (row.depth - 1)}{icon}"
+
+
+@typechecked
+def _row_name(*, row: TreeRow) -> str:
+    return ROOT_LABEL if row.path == ROOT else row.path.split(SEPARATOR)[-1]
+
+
+@typechecked
+def _row_label(*, row: TreeRow, is_cursor: bool) -> str:
+    return f"{_row_lead(row=row, is_cursor=is_cursor)}{_row_name(row=row)}"
+
+
+@typechecked
+def _typing_markup(*, name: str, at: int, style: Optional[str]) -> List[Any]:
+    """*name* in *style* with the typing cursor on letter *at* (a space after
+    the name when *at* is at its end)."""
+    after = at + 1
+    letter = name[at:after] or " "
+    parts: List[Any] = [
+        (style, name[:at]),
+        (ATTR_TYPING, letter),
+        (style, name[after:]),
+    ]
+    return [part for part in parts if part[1]]
 
 
 class CategoryTreeScreen(urwid.WidgetWrap):
@@ -109,24 +142,14 @@ class CategoryTreeScreen(urwid.WidgetWrap):
         self.expanded: Set[str] = set()
         self.cursor_path: str = ROOT
         self.adding: bool = False
-        # A look-alike was shown; the next Enter creates the category.
-        self.confirm_pending: bool = False
         self.status: str = ""
+        # What is typed while adding (shown in the tree, not on its own).
         self.input = urwid.Edit("")
 
         self._walker = urwid.SimpleFocusListWalker([])
-        self._preview = urwid.Text("")
+        self._hint = urwid.Text("")
         self._legend = urwid.Text("")
-        self._footer = urwid.Pile(
-            [
-                urwid.Divider("─"),
-                self.input,
-                self._preview,
-                urwid.Divider("─"),
-                urwid.AttrMap(self._legend, "navigation"),
-            ]
-        )
-        self._footer.focus_position = 1
+        self._footer = urwid.Pile([])
         self._frame = urwid.Frame(
             body=urwid.ListBox(self._walker),
             header=urwid.Pile(
@@ -184,6 +207,26 @@ class CategoryTreeScreen(urwid.WidgetWrap):
         )
 
     def _refresh(self) -> None:
+        footer: List[urwid.Widget] = [urwid.Divider("─")]
+        if self.adding:
+            self._show_adding()
+        else:
+            self._show_browsing()
+            where = self.cursor_path or ROOT_LABEL
+            self._hint.set_text(f"n: add a category under {where}")
+            footer += [self._hint, urwid.Divider("─")]
+        legend: List[Any] = []
+        if self.status:
+            legend += [("error", self.status), "\n"]
+        legend.append(ADDING_LEGEND if self.adding else BROWSING_LEGEND)
+        self._legend.set_text(legend)
+        footer.append(urwid.AttrMap(self._legend, "navigation"))
+        self._footer.contents = [
+            (widget, self._footer.options()) for widget in footer
+        ]
+        self._frame.focus_position = "body"
+
+    def _show_browsing(self) -> None:
         rows = self._rows()
         index = self._cursor_index(rows=rows)
         self.cursor_path = rows[index].path
@@ -199,58 +242,80 @@ class CategoryTreeScreen(urwid.WidgetWrap):
         ]
         self._walker.set_focus(index)
 
-        where = self.cursor_path or ROOT_LABEL
-        if self.adding:
-            self.input.set_caption(f"Add under {where}: ")
-            self._legend.set_text(ADDING_LEGEND)
-            self._frame.focus_position = "footer"
-        else:
-            self.input.set_caption(f"n: add a category under {where}")
-            self._legend.set_text(BROWSING_LEGEND)
-            self._frame.focus_position = "body"
-        self._preview.set_text(self._preview_markup())
+    def _typed_paths(self) -> Tuple[List[str], str, int]:
+        """The paths along what is typed (from the node it is added under), the
+        path of the part the typing cursor is in ('' for a part not typed yet,
+        after a ``:``) and where in that part the cursor is."""
+        text = self.input.edit_text.lower()
+        position = self.input.edit_pos
+        parts = text.split(SEPARATOR)
+        index = text[:position].count(SEPARATOR)
+        at = position - (text.rfind(SEPARATOR, 0, position) + 1)
+        paths: List[str] = []
+        walked = self.cursor_path
+        typing = ""
+        for number, part in enumerate(parts):
+            if part:
+                walked = f"{walked}{SEPARATOR}{part}" if walked else part
+                paths.append(walked)
+            if number == index:
+                typing = walked if part else ""
+        return paths, typing, at
 
-    def _preview_markup(self) -> Any:
-        """What Enter would do in adding mode, and any warnings."""
-        if not self.adding:
-            return ""
-        lines: List[Tuple[Optional[str], str]] = []
-        if self.status:
-            lines.append(("error", self.status))
-        plan = self._plan()
-        if plan.error is not None:
-            empty = not self.input.edit_text.strip()
-            lines.append((None if empty else "error", plan.error))
-        elif plan.already_exists:
-            lines.append((None, f"{plan.full_path} already exists."))
-            lines.append((None, "Enter uses it."))
-        else:
-            for position, path in enumerate(plan.created):
-                label = "creates  " if position == 0 else " " * 9
-                lines.append((None, f"{label}{path}"))
-            if plan.look_alikes:
-                alike = ", ".join(plan.look_alikes)
-                lines.append(("error", f"Looks like existing: {alike}"))
-                if self.confirm_pending:
-                    lines.append(
-                        (
-                            "error",
-                            "Press Enter again to create it anyway, or Esc.",
-                        )
-                    )
-            if plan.same_name_elsewhere:
-                shown = plan.same_name_elsewhere[:_SHOWN_ELSEWHERE]
-                more = len(plan.same_name_elsewhere) - len(shown)
-                suffix = f" (+{more} more)" if more else ""
-                lines.append(
-                    (None, f"Same name elsewhere: {', '.join(shown)}{suffix}")
+    def _show_adding(self) -> None:
+        """The tree as it will be: the categories Enter creates are in it,
+        highlighted (the typing cursor in the part being typed); what
+        exists already looks as always."""
+        paths, typing, at = self._typed_paths()
+        end = paths[-1] if paths else self.cursor_path
+        view = self.store.with_path(path=end) if paths else self.store
+        new = {path for path in paths if not self.store.exists(path=path)}
+        expanded = set(self.expanded)
+        self._expand_into(expanded=expanded, path=self.cursor_path)
+        for path in paths[:-1]:
+            expanded.add(path)
+        rows = visible_tree_rows(store=view, expanded=expanded)
+        # A part not typed yet (just after a ``:``): an empty new row under
+        # the last part typed, with the cursor in it.
+        after_colon = typing == "" and self.input.edit_text[
+            : self.input.edit_pos
+        ].endswith(SEPARATOR)
+        widgets: List[urwid.Widget] = []
+        focus = 0
+        for row in rows:
+            name = _row_name(row=row)
+            style = ATTR_NEW if row.path in new else None
+            markup: List[Any] = [_row_lead(row=row, is_cursor=False)]
+            if row.path == typing and typing:
+                markup += _typing_markup(name=name, at=at, style=style)
+                focus = len(widgets)
+            else:
+                markup.append((style, name) if style else name)
+            widgets.append(urwid.Text(markup, wrap="clip"))
+            if after_colon and row.path == end:
+                lead = _row_lead(
+                    row=TreeRow(
+                        path="-",
+                        depth=row.depth + 1,
+                        has_children=False,
+                        expanded=False,
+                    ),
+                    is_cursor=False,
                 )
-        markup: List[Any] = []
-        for position, (attr, text) in enumerate(lines):
-            if position:
-                markup.append("\n")
-            markup.append((attr, text) if attr else text)
-        return markup or ""
+                focus = len(widgets)
+                widgets.append(
+                    urwid.Text([lead, (ATTR_TYPING, " ")], wrap="clip")
+                )
+        self._walker[:] = widgets
+        self._walker.set_focus(focus)
+
+    @staticmethod
+    def _expand_into(*, expanded: Set[str], path: str) -> None:
+        if not path:
+            return
+        segments = path.split(SEPARATOR)
+        for stop in range(1, len(segments) + 1):
+            expanded.add(SEPARATOR.join(segments[:stop]))
 
     # -------------------------------------------------------------- keys
 
@@ -312,7 +377,6 @@ class CategoryTreeScreen(urwid.WidgetWrap):
         if key == "esc":
             self.adding = False
             self.input.set_edit_text("")
-            self.confirm_pending = False
             self.status = ""
             self._refresh()
             return
@@ -322,6 +386,12 @@ class CategoryTreeScreen(urwid.WidgetWrap):
         before = (self.input.edit_text, self.input.edit_pos)
         if key in _EDIT_KEYS:
             self.input.keypress((maxcol,), key)
+        elif key in CUT_PART_KEYS:
+            position = self.input.edit_pos
+            self.input.set_edit_text(
+                cut_to_separator(text=self.input.edit_text, position=position)
+            )
+            self.input.set_edit_pos(position)
         elif len(key) == 1:
             character = key.lower()
             if character.isascii() and (
@@ -329,9 +399,6 @@ class CategoryTreeScreen(urwid.WidgetWrap):
             ):
                 self.input.keypress((maxcol,), character)
         if (self.input.edit_text, self.input.edit_pos) != before:
-            if self.input.edit_text != before[0]:
-                # A different name: ask again, and drop the old error.
-                self.confirm_pending = False
             self.status = ""
             self._refresh()
         elif self.status and len(key) == 1:
@@ -345,16 +412,11 @@ class CategoryTreeScreen(urwid.WidgetWrap):
         if plan.already_exists:
             self._on_use(plan.full_path)
             return
-        if plan.look_alikes and not self.confirm_pending:
-            self.confirm_pending = True
-            self._refresh()
-            return
         try:
             self.store.add(path=plan.full_path)
         except (CategorySaveError, ValueError, OSError) as error:
             # Nothing was written; keep the screen so the user can retry.
             self.status = f"Could not save: {error}"
-            self.confirm_pending = False
             self._refresh()
             return
         self._on_use(plan.full_path)
